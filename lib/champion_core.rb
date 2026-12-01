@@ -1,4 +1,3 @@
-require 'rest_client'
 require 'json'
 require 'securerandom'
 require 'sparql'
@@ -6,6 +5,10 @@ require 'sparql/client'
 require 'linkeddata'
 require 'safe_yaml'
 require 'rdf/nquads'
+require 'uri'
+require 'ftr_ruby'
+require_relative 'fdp_index'
+require_relative 'champion_http_client'
 
 # The Champion module provides core functionality for executing assessments and tests
 # against digital objects using RDF, SPARQL, and external APIs.
@@ -91,10 +94,6 @@ module Champion
     def get_test_endpoints_for_metric(metric:)
       # metrics contains the Metric DOI from fairsharing.  Now lookip against FDP Index to get the tests
       # <http://semanticscience.org/resource/SIO_000233>
-      # Define the remote SPARQL endpoint URL
-      fdp_url = Configuration.fdpindex_sparql
-      # Create a SPARQL client instance
-      client = SPARQL::Client.new(fdp_url)
       endpoints = []
 
       # Define your SPARQL query to get the associated test for a metric
@@ -109,7 +108,7 @@ module Champion
       SPARQL
 
       # Execute the query
-      solutions = client.query(query)
+      solutions = Champion::FDPIndex.query(query)
       solutions.each do |result|
         endpoints << [result[:testid].value, result[:endpoint].value]
       end
@@ -132,9 +131,6 @@ module Champion
     #   endpoint = core.get_test_endpoint_for_testid(testid: 'https://tests.ostrails.eu/tests/test1')
     #   puts endpoint
     def get_test_endpoint_for_testid(testid:)
-      fdp_url = Configuration.fdpindex_sparql
-      # Create a SPARQL client instance
-      client = SPARQL::Client.new(fdp_url)
       # Define your SPARQL query to get the associated endpoint for a testid
       query = <<-SPARQL
         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -145,17 +141,36 @@ module Champion
       SPARQL
 
       # Execute the query
-      warn "\n\n\n\nQuery against #{fdp_url}  is \n#{query}\n\n\n\n"
-      solutions = client.query(query)
+      warn "\n\n\n\nQuery against #{Configuration.fdp_index_sparql}  is \n#{query}\n\n\n\n"
+      solutions = Champion::FDPIndex.query(query)
       warn solutions.inspect
+
+      unless solutions.first
+        warn "No endpointURL found in the FDP index for test #{testid} — skipping"
+        return nil
+      end
+
       solutions.first[:endpoint].value # can be onlhy one
     end
+
+    # Maximum number of tests run concurrently against any single host.
+    # Champion treats tests as fully independent and normally fires them all
+    # in parallel — efficient, since most tests live on different servers.
+    # But several of the most-used tests happen to share the same backend
+    # (e.g. most OSTrails core tests live on tests.ostrails.eu), and
+    # unbounded parallelism against one host can saturate it. Grouping by
+    # host preserves full cross-host parallelism while capping concurrency
+    # within any single host. Configurable via CHAMPION_PER_HOST_TEST_CONCURRENCY.
+    PER_HOST_TEST_CONCURRENCY = Integer(ENV.fetch('CHAMPION_PER_HOST_TEST_CONCURRENCY', 3))
 
     #  THIS IS CALLED BY ALGORITHM!
     #  THIS IS CALLED BY ALGORITHM!
     #  THIS IS CALLED BY ALGORITHM!
     #  THIS IS CALLED BY ALGORITHM!
     # Executes tests on multiple endpoints and generates a JSON-LD result set.
+    # Tests are grouped by destination host; different hosts run fully in
+    # parallel, but tests sharing the same host are capped at
+    # {PER_HOST_TEST_CONCURRENCY} concurrent requests to avoid saturating it.
     #
     # @param subject [String] The GUID of the digital object to assess.
     # @param endpoints [Array<String>] The list of test endpoint URLs.
@@ -171,28 +186,108 @@ module Champion
       mutex = Mutex.new
       results = []
 
-      threads = endpoints.map do |idpair|
+      # Split the algorithm's tests into one list per destination host —
+      # e.g. all the tests.ostrails.eu tests end up in one group, all the
+      # w3id.org ones in another, etc.
+      # This is done to try to be polite to the test hosts: we want to run tests in 
+      # parallel, but not so many that we saturate any one host. So we run all the hosts in parallel, 
+      # but within each host we run only a limited number of tests at once (PER_HOST_TEST_CONCURRENCY). 
+      grouped = endpoints.group_by { |idpair| endpoint_host(idpair[:endpoint]) }
+
+      # Two levels of threading here, on purpose:
+      #
+      #   OUTER (host_threads) — one thread per distinct host, all started
+      #   together. This is what gives us full cross-host parallelism: a
+      #   host with 1 test and a host with 20 tests both start working at
+      #   the same instant, and neither waits on the other.
+      #
+      #   INNER (batch_threads) — *within* one host's own thread, its tests
+      #   are run in batches of at most PER_HOST_TEST_CONCURRENCY at a time
+      #   (via each_slice), joining each batch before starting the next.
+      #   This is what caps concurrency against any single host: a host
+      #   with 20 tests runs them 3-at-a-time in ~7 sequential rounds,
+      #   however many *other* hosts are also being hit at the same time.
+      host_threads = grouped.map do |_host, host_endpoints|
         Thread.new do
-          begin
-            result = run_test(guid: subject, testapi: idpair[:endpoint], testid: idpair[:testid])
-          rescue StandardError => e
-            warn "Thread for #{idpair[:testid]} failed unexpectedly: #{e.message}"
-            result = {
-              '@type'          => 'ftr:TestResult',
-              '@id'            => "urn:fairchampion:thread-error:#{SecureRandom.uuid}",
-              'status'         => 'indeterminate',
-              'log'            => "Test execution thread failed: #{e.message}",
-              'outputFromTest' => idpair[:testid]
-            }
+          host_endpoints.each_slice(PER_HOST_TEST_CONCURRENCY) do |batch|
+            batch_threads = batch.map { |idpair| test_thread(subject:, idpair:, mutex:, results:) }
+            batch_threads.each(&:join) # wait for this batch before starting the host's next one
           end
-          mutex.synchronize { results << result }
         end
       end
-      threads.each(&:join)
+      host_threads.each(&:join) # wait for every host to finish all its batches
 
       output = Champion::Output.new(benchmarkid: bmid, subject: subject)
       output.build_output(results: results) # returns jsonld
     end
+
+    # @param endpoint [String] a test's endpoint URL
+    # @return [String, nil] its host, or nil if the URL can't be parsed
+    def endpoint_host(endpoint)
+      URI(endpoint).host
+    rescue URI::InvalidURIError, ArgumentError
+      nil
+    end
+    private :endpoint_host
+
+    # Spawns a thread running a single test and appending its result (or a
+    # synthesized indeterminate result on failure) to the shared, mutex-guarded
+    # +results+ array. Extracted from {#execute_on_endpoints} so it can be
+    # reused per-host-batch there.
+    #
+    # @return [Thread]
+    def test_thread(subject:, idpair:, mutex:, results:)
+      Thread.new do
+        begin
+          result = run_test(guid: subject, testapi: idpair[:endpoint])
+        rescue StandardError => e
+          warn "Thread for #{idpair[:testid]} failed unexpectedly: #{e.message}"
+          result = error_result(subject: subject, idpair: idpair, message: "Test execution thread failed: #{e.message}")
+        end
+        if result.is_a?(Hash) && !result.key?('@type') && !result.key?('@graph')
+          warn "Test #{idpair[:testid]} returned unexpected result: #{result.inspect}"
+          result = error_result(subject: subject, idpair: idpair, message: "Test returned unexpected result: #{result.inspect}")
+        end
+        mutex.synchronize { results << result }
+      end
+    end
+    private :test_thread
+
+    # Builds a synthesized error result using the canonical FtrRuby::Output
+    # builder, so failures are represented identically to real test output
+    # (same predicates, same shape) rather than hand-rolled hashes.
+    # FtrRuby::Output assigns the TestResult's @id itself.
+    #
+    # FtrRuby::Output rebuilds ftr:outputFromTest from meta[:protocol] +
+    # meta[:host] + meta[:basePath] + meta[:testid] rather than taking a
+    # ready-made URI, so idpair[:testid] (the exact string parse_single_test_response
+    # in Algorithm matches ftr:outputFromTest against) is passed as protocol/host/basePath
+    # together with an empty local testid — the munging in FtrRuby::Output's
+    # initializer then reassembles it byte-for-byte instead of appending a
+    # second copy of it.
+    #
+    # @return [Hash] a parsed JSON-LD ftr:TestResult document
+    def error_result(subject:, idpair:, message:)
+      testid = idpair[:testid].to_s
+      testid = 'urn:fairchampion:unknown-test' if testid.strip.empty?
+
+      output = FtrRuby::Output.new(
+        testedGUID: subject,
+        meta: {
+          testname: testid,
+          description: 'Test execution error',
+          metric: testid,
+          testversion: 'n/a',
+          protocol: testid,
+          host: testid,
+          basePath: testid
+        }
+      )
+      output.score = 'error'
+      output.comments << message
+      JSON.parse(output.createEvaluationResponse)
+    end
+    private :error_result
 
     #  THIS IS CALLED BY ALGORITHM via CORE!
     #  THIS IS CALLED BY ALGORITHM!
@@ -200,38 +295,33 @@ module Champion
     #  THIS IS CALLED BY ALGORITHM!
     #  THIS IS CALLED BY ALGORITHM!
     # Runs a single test against a test API endpoint.
-    # Note: The test API URL is derived from the testapi parameter, which is temporarily munged to extract the test name.
     #
     # @param testapi [String] The API endpoint for the test.
     # @param guid [String] The GUID of the digital object to assess.
     # @return [Hash] The parsed JSON response from the test API.
-    # @raise [RestClient::Exception] If the HTTP request to the test API fails.
+    #   On failure (non-2xx or transport error), a Hash with an 'error' key.
     # @example
     #   core = Champion::Core.new
     #   result = core.run_test(testapi: 'https://tests.ostrails.eu/tests/test1/api', guid: 'https://example.org/target/456')
     #   puts result
-    def run_test(testapi:, guid:, testid:)
-      testurl = testapi
+    def run_test(testapi:, guid:)
       begin
-        result = RestClient::Request.execute(
-          url: testurl,
-          method: :post,
-          payload: { 'resource_identifier' => guid }.to_json,
-          headers: {
-            'Content-Type' => 'application/json',
-            'Accept' => 'application/json'
-          }
+        result = Champion::HTTPClient.post(
+          testapi,
+          json: { 'resource_identifier' => guid },
+          headers: { 'Accept' => 'application/json' }
         )
-      rescue RestClient::ExceptionWithResponse => e
-        warn "Test Execution failed with status: #{e.response.code}"
-        warn "Error details: #{e.response.body}"
-        return JSON.parse({ error: "#{testurl} did not respond happily.  Are you sure the test is registered? #{e.message}" }.to_json)
+        unless result.status.success?
+          warn "Test Execution failed with status: #{result.code}"
+          warn "Error details: #{result}"
+          return JSON.parse({ error: "#{testapi} did not respond happily.  Are you sure the test is registered? #{result.status}" }.to_json)
+        end
       rescue StandardError => e
         warn "Test Execution Unexpected error: #{e.message}"
-        warn "#{testurl} did not respond happily"
-        return JSON.parse({ error: "#{testurl} did not respond happily. Are you sure the test is registered? #{e.message}" }.to_json)
+        warn "#{testapi} did not respond happily"
+        return JSON.parse({ error: "#{testapi} did not respond happily. Are you sure the test is registered? #{e.message}" }.to_json)
       end
-      body = result.body.encode('UTF-8', invalid: :replace, undef: :replace, replace: "\u{FFFD}")
+      body = result.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: "\u{FFFD}")
       JSON.parse(body)
     end
 
@@ -250,9 +340,6 @@ module Champion
     def get_tests(testid: nil)
       warn 'IN GET TESTS'
       testid = testid.to_s.gsub(%r{.*/}, '') # if we are sent the entire URI, then just take the identifier part at the end
-
-      sparqlurl = Configuration.fdpindex_sparql
-      client = SPARQL::Client.new(sparqlurl)
 
       testsquery = <<EOQ
       PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -276,7 +363,7 @@ module Champion
       }
 EOQ
 
-      results = client.query(testsquery)
+      results = Champion::FDPIndex.query(testsquery)
 
       results.select! { |res| res[:identifier].to_s =~ /#{testid}/ } if testid
 
@@ -331,49 +418,47 @@ EOQ
         # Add more fields if the API ever requires them in future
       }
       headers = {
-        content_type: :json, # shorthand for 'application/json'
-        accept: :json # tells server you'd like JSON back
-        # 'Authorization': 'Bearer your-token'   # uncomment/add if needed
+        'Accept' => 'application/json' # tells server you'd like JSON back
+        # 'Authorization' => 'Bearer your-token'   # uncomment/add if needed
       }
 
       begin
-        response = RestClient.post(
-          endpoint,
-          payload.to_json, # explicitly convert to JSON string
-          headers
-        )
-
-        warn "Success! Status: #{response.code}"
-        warn 'Response body:'
-        warn response.body # usually JSON-LD or assessment result
-      rescue RestClient::ExceptionWithResponse => e
-        warn "Test Execution failed with status: #{e.response.code}"
-        warn "Error details: #{e.response.body}"
+        response = Champion::HTTPClient.post(endpoint, json: payload, headers: headers)
+        body = response.to_s # usually JSON-LD or assessment result
+        if response.status.success?
+          warn "Success! Status: #{response.code}"
+          warn 'Response body:'
+        else
+          warn "Test Execution failed with status: #{response.code}"
+          warn 'Error details:'
+        end
+        warn body
       rescue StandardError => e
+        # Transport failure: no body to pass on; the caller's parser reports it.
         warn "Test Execution Unexpected error: #{e.message}"
+        body = ''
       end
-      response.body # pass JSON back to caller for further processing
+      body # pass JSON back to caller for further processing
     end
 
     def register_test(test_turtle:)
       warn "client url is #{test_turtle}"
       begin
-        resp = RestClient::Request.execute(
-          method: :post,
-          url: Configuration.fdp_index_proxy,
-          payload: { 'clientUrl' => test_turtle }.to_json, # this needs to respond with DCAT, so I use the proxy at algorithm_guid (set in initialize)
-          headers: { accept: 'application/json', content_type: 'application/json' },
-          max_redirects: 10
+        resp = Champion::HTTPClient.post(
+          Configuration.fdp_index_proxy,
+          json: { 'clientUrl' => test_turtle }, # this needs to respond with DCAT, so I use the proxy at algorithm_guid (set in initialize)
+          headers: { 'Accept' => 'application/json' }
         )
-      rescue RestClient::ExceptionWithResponse => e
-        warn "Test Registration failed with status: #{e.inspect}"
-        warn "Error details: #{e.inspect}"
-        return "Test Registration failed #{e.message}.  Please make sure your turtle is returned from #{test_turtle} and is valid turtle"
+        unless resp.status.success?
+          warn "Test Registration failed with status: #{resp.code}"
+          warn "Error details: #{resp}"
+          return "Test Registration failed #{resp.status}.  Please make sure your turtle is returned from #{test_turtle} and is valid turtle"
+        end
       rescue StandardError => e
         warn "Test Registration Unexpected error: #{e.inspect}"
         return "Test Registration failed #{e.message}.  Please make sure your turtle is returned from #{test_turtle} and is valid turtle"
       end
-      resp
+      resp.to_s
     end
   end
 end

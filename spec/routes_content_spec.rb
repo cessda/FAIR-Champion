@@ -29,7 +29,7 @@ RSpec.describe 'Champion Routes' do
       { 'algo1' => ['Algorithm 1', 'Scoring Function'] }
     )
     allow(Algorithm).to receive(:retrieve_by_id).with(algorithm_id: 'algo1').and_return('https://docs.google.com/spreadsheets/d/algo1')
-    allow(Algorithm).to receive(:generate_assess_algorithm_openapi).with(algorithmid: 'algo1').and_return({ openapi: '3.0.0' })
+    allow(Algorithm).to receive(:generate_assess_algorithm_openapi).with(hash_including(algorithmid: 'algo1')).and_return({ openapi: '3.0.0' })
     allow(Algorithm).to receive(:new).and_return(algorithm_mock)
     allow(Algorithm).to receive(:list).and_return([{identifier: "123", title: "mock", description: "desc"}])
     allow(algorithm_mock).to receive(:register)
@@ -192,10 +192,169 @@ RSpec.describe 'Champion Routes' do
       expect { JSON.parse(last_response.body) }.not_to raise_error
     end
 
+    it 'returns 207 Multi-Status (JSON) when the TestResultSet contains an error result' do
+      allow(algorithm_mock).to receive(:process).and_return({ resultset: '{}', has_errors: true })
+      post '/champion/assess/algorithm/algo1', payload, { 'HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'application/json' }
+      expect(last_response.status).to eq(207)
+    end
+
+    it 'returns 207 Multi-Status (HTML) when the TestResultSet contains an error result' do
+      allow(algorithm_mock).to receive(:process).and_return(
+        { resultset: '{}', has_errors: true, metadata: RDF::Graph.new, test_results: {}, narratives: [],
+          testedguid: 'https://example.org/target/456', guidances: [], tests: [], conditions: [] }
+      )
+      post '/champion/assess/algorithm/algo1', payload, { 'HTTP_ACCEPT' => 'text/html', 'CONTENT_TYPE' => 'application/json' }
+      expect(last_response.status).to eq(207)
+    end
+
     # it 'returns JSON-LD string for text/turtle' do
     #   post '/champion/assess/algorithm/algo1', payload, { 'HTTP_ACCEPT' => 'text/turtle', 'CONTENT_TYPE' => 'application/json' }
     #   expect(last_response.status).to eq(200)
     #   expect(last_response.content_type).to match(%r{text/turtle})
     # end
+  end
+
+  # The public base URL used in page examples and algorithm identifiers:
+  # CHAMPION_BASE_URL when set, otherwise the address the request arrived on.
+  describe 'public base URL (CHAMPION_BASE_URL)' do
+    around do |example|
+      saved = ENV.fetch('CHAMPION_BASE_URL', nil)
+      example.run
+    ensure
+      saved.nil? ? ENV.delete('CHAMPION_BASE_URL') : ENV['CHAMPION_BASE_URL'] = saved
+    end
+
+    it 'uses CHAMPION_BASE_URL in the example command on the tests page' do
+      ENV['CHAMPION_BASE_URL'] = 'https://w3id.org/FAIR-Champion/'
+      get '/champion/tests/', {}, { 'HTTP_ACCEPT' => 'text/html' }
+      expect(last_response.body)
+        .to include('curl -L -H "Accept: application/json" https://w3id.org/FAIR-Champion/tests/')
+    end
+
+    it "falls back to the request's own address when CHAMPION_BASE_URL is unset" do
+      ENV.delete('CHAMPION_BASE_URL')
+      get '/champion/tests/', {}, { 'HTTP_ACCEPT' => 'text/html', 'HTTP_HOST' => 'champion.example.net' }
+      expect(last_response.body).to include('http://champion.example.net/champion/tests/')
+      expect(last_response.body).not_to include('ostrails')
+    end
+
+    it 'mints algorithm identifiers under CHAMPION_BASE_URL' do
+      ENV['CHAMPION_BASE_URL'] = 'https://w3id.org/FAIR-Champion'
+      get '/champion/algorithms/algo1', {}, { 'HTTP_ACCEPT' => 'text/turtle' }
+      expect(Algorithm).to have_received(:new).with(hash_including(baseURI: 'https://w3id.org/FAIR-Champion'))
+    end
+
+    it "mints algorithm identifiers under the request's own address when unset" do
+      ENV.delete('CHAMPION_BASE_URL')
+      get '/champion/algorithms/algo1', {}, { 'HTTP_ACCEPT' => 'text/turtle', 'HTTP_HOST' => 'champion.example.net' }
+      expect(Algorithm).to have_received(:new).with(hash_including(baseURI: 'http://champion.example.net/champion'))
+    end
+  end
+
+  describe 'POST /champion/harvest_only' do
+    let(:w3id) { 'https://w3id.org/FAIR_Tests/assess/test/fc_harvest_only' }
+    let(:deployed) { 'https://tests.example.org/tests/assess/test/fc_harvest_only' }
+
+    it 'calls the harvest-only test by its persistent identifier, through the 307' do
+      allow(Champion::Core).to receive(:new).and_call_original # real HTTP path, stubbed by WebMock
+      stub_request(:post, w3id).to_return(status: 307, headers: { 'Location' => deployed })
+      stub_request(:post, deployed)
+        .with(body: { resource_identifier: 'https://doi.org/10.1038/sdata.2016.18' }.to_json)
+        .to_return(status: 200, body: '{"harvested": true}')
+
+      post '/champion/harvest_only', { resource_identifier: 'https://doi.org/10.1038/sdata.2016.18' }.to_json,
+           { 'CONTENT_TYPE' => 'application/json' }
+
+      expect(last_response.body).to eq('{"harvested": true}')
+      expect(a_request(:post, w3id)).to have_been_made.once
+    end
+  end
+
+  describe 'POST /champion/test-execution-proxy (metadata file upload)' do
+    let(:w3id) { 'https://w3id.org/FAIR_Tests/assess/test/fc_example' }
+    let(:target) { 'https://tests.example.org/tests/assess/test/fc_example' }
+    let(:crate) { '{"@context": "https://w3id.org/ro/crate/1.1/context", "@graph": []}' }
+    let(:upload) do
+      Rack::Test::UploadedFile.new(StringIO.new(crate), 'application/json', original_filename: 'ro-crate-metadata.json')
+    end
+
+    it 'forwards the upload as a single "file" field, through a 307' do
+      stub_request(:post, w3id).to_return(status: 307, headers: { 'Location' => target })
+      stub_request(:post, target).to_return(status: 200, body: '{}')
+
+      post '/champion/test-execution-proxy',
+           { endpoint: w3id, submission_mode: 'metadata_file', metadata_file: upload }
+
+      expect(a_request(:post, target).with do |req|
+        req.headers['Content-Type'].to_s.start_with?('multipart/form-data') &&
+          req.body.include?('name="file"; filename="ro-crate-metadata.json"') &&
+          req.body.include?(crate) &&
+          !req.body.include?('file[tempfile]')
+      end).to have_been_made.once
+    end
+  end
+
+  # Issue #44: an FDP Index failure is the Index's fault, reported as 503.
+  describe 'when the FDP Index fails' do
+    let(:index_failure) do
+      Champion::DownstreamServiceError.new(
+        service: Champion::FDPIndex::SERVICE_NAME,
+        service_endpoint: 'https://tools.ostrails.eu/repositories/fdpindex-fdp',
+        detail: 'Query evaluation error: Insufficient free Heap Memory <b>154Mb</b>'
+      )
+    end
+    let(:payload) { { guid: 'https://example.org/target/456' }.to_json }
+
+    def expect_downstream_json_503
+      expect(last_response.status).to eq(503)
+      expect(last_response.headers['Retry-After']).to eq(Champion::ChampionApp::DOWNSTREAM_RETRY_AFTER_SECONDS.to_s)
+      expect(last_response.content_type).to match(%r{application/json})
+      body = JSON.parse(last_response.body)
+      expect(body['error']).to eq('Downstream service unavailable')
+      expect(body['service']).to eq(Champion::FDPIndex::SERVICE_NAME)
+      expect(body['message']).to include('not a fault in Champion')
+      expect(body['detail']).to include('Insufficient free Heap Memory')
+    end
+
+    it 'GET /champion/algorithms/ (JSON) returns 503 naming the Index' do
+      allow(Algorithm).to receive(:list).and_raise(index_failure)
+      get '/champion/algorithms/', {}, { 'HTTP_ACCEPT' => 'application/json' }
+      expect_downstream_json_503
+    end
+
+    it 'GET /champion/algorithms/ (HTML) returns a 503 error page with the Index detail escaped' do
+      allow(Algorithm).to receive(:list).and_raise(index_failure)
+      get '/champion/algorithms/', {}, { 'HTTP_ACCEPT' => 'text/html' }
+      expect(last_response.status).to eq(503)
+      expect(last_response.content_type).to match(%r{text/html})
+      expect(last_response.body).to include(Champion::FDPIndex::SERVICE_NAME)
+      expect(last_response.body).to include('&lt;b&gt;154Mb')
+      expect(last_response.body).not_to include('<b>154Mb')
+    end
+
+    it 'GET /champion/assess/algorithms/new returns 503' do
+      allow(Algorithm).to receive(:list).and_raise(index_failure)
+      get '/champion/assess/algorithms/new', {}, { 'HTTP_ACCEPT' => 'text/html' }
+      expect(last_response.status).to eq(503)
+    end
+
+    it 'GET /champion/tests/ (JSON) returns 503 naming the Index' do
+      allow(Champion::Core.new).to receive(:get_tests).and_raise(index_failure)
+      get '/champion/tests/', {}, { 'HTTP_ACCEPT' => 'application/json' }
+      expect_downstream_json_503
+    end
+
+    it 'POST /champion/assess/algorithm/:algorithmid (JSON) returns 503 naming the Index' do
+      allow(algorithm_mock).to receive(:process).and_raise(index_failure)
+      post '/champion/assess/algorithm/algo1', payload,
+           { 'HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'application/json' }
+      expect_downstream_json_503
+    end
+
+    it 'GET /champion/algorithms/:algorithmid returns 503' do
+      allow(algorithm_mock).to receive(:gather_metadata).and_raise(index_failure)
+      get '/champion/algorithms/algo1', {}, { 'HTTP_ACCEPT' => 'text/turtle' }
+      expect(last_response.status).to eq(503)
+    end
   end
 end

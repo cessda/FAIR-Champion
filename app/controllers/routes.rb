@@ -3,6 +3,12 @@ require 'stringio'
 
 module Champion
   class ChampionApp < Sinatra::Base
+    # Retry-After hint (seconds) sent with a 503 when a downstream service fails.
+    DOWNSTREAM_RETRY_AFTER_SECONDS = 120
+
+    # Assessment endpoint of the harvest-only test, by its persistent identifier.
+    HARVEST_ONLY_TEST_ENDPOINT = 'https://w3id.org/FAIR_Tests/assess/test/fc_harvest_only'.freeze
+
     # Configures Sinatra routes and settings for the Champion application, handling
     # test listings, algorithm registration, display, and assessment execution.
     # @note This file assumes a Sinatra application context and depends on Algorithm and Champion::Core classes.
@@ -37,6 +43,33 @@ module Champion
         response.headers['Access-Control-Allow-Origin'] = '*'
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
         response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, Accept'
+      end
+
+      # In development, Sinatra's debug page would otherwise pre-empt the
+      # handler below, hiding the 503 that production clients actually get.
+      set :show_exceptions, :after_handler if development?
+
+      # A service Champion depends on (currently the FDP Index) failed: report
+      # it as that service's fault (503), not as a Champion internal error (500).
+      error Champion::DownstreamServiceError do
+        failure = env['sinatra.error']
+        status 503
+        headers 'Retry-After' => DOWNSTREAM_RETRY_AFTER_SECONDS.to_s
+        message = "Champion could not complete this request because a service it depends on, " \
+                  "the #{failure.service}, failed or could not be reached. This is not a fault in " \
+                  'Champion itself; please try again later.'
+        if request.preferred_type('text/html', 'application/json', 'application/ld+json').to_s =~ /json/
+          content_type :json
+          { error: 'Downstream service unavailable',
+            message: message,
+            service: failure.service,
+            service_endpoint: failure.service_endpoint,
+            detail: failure.detail }.to_json
+        else
+          content_type :html
+          detail = Rack::Utils.escape_html(failure.detail)
+          erb :error, locals: { message: "#{message} (#{failure.service} reported: #{detail})" }
+        end
       end
 
       # Redirects requests to the Champion API specification.
@@ -190,7 +223,9 @@ module Champion
         error 406
       end
       post '/champion/harvest_only' do
-        endpoint = 'https://tests.ostrails.eu/tests/assess/test/fc_harvest_only'
+        # Persistent identifier for the harvest-only test; w3id redirects (307)
+        # to wherever the test is currently deployed.
+        endpoint = HARVEST_ONLY_TEST_ENDPOINT
         if request.content_type == 'application/json'
           begin
             body = request.body.read # to see it!
@@ -248,14 +283,16 @@ module Champion
           # Optional: read and validate JSON early (prevents sending invalid data upstream)
           begin
             metadata_content = file[:tempfile].read
-            JSON.parse(metadata_content)  # raises if not valid JSON
-            file[:tempfile].rewind        # important! rewind so RestClient can read it again
+            JSON.parse(metadata_content) # raises if not valid JSON
           rescue JSON::ParserError
             halt 400, { error: 'Uploaded file is not valid JSON' }.to_json
           end
 
           # Forward as multipart/form-data with the exact field name 'file'
-          payload = { file: file } # RestClient handles Tempfile → multipart upload automatically
+          # (the client sets the multipart Content-Type and boundary itself)
+          upload = ::HTTP::FormData::File.new(StringIO.new(metadata_content),
+                                              filename: file[:filename],
+                                              content_type: file[:type] || 'application/json')
 
           headers = {
             'Accept' => 'application/json, application/ld+json',
@@ -268,17 +305,11 @@ module Champion
           end
 
           begin
-            response = RestClient.post(
-              endpoint,
-              payload,
-              headers.merge(content_type: 'multipart/form-data') # RestClient adds boundary automatically
-            )
-            raw_output = response.body
+            # Any upstream status (including 4xx/5xx) is passed back to the caller as-is
+            response = Champion::HTTPClient.post(endpoint, form: { file: upload }, headers: headers)
+            raw_output = response.to_s
+            raw_output = '{}' if raw_output.empty? && !response.status.success?
             status response.code
-          rescue RestClient::ExceptionWithResponse => e
-            raw_output = e.response.body || '{}'
-            status e.http_code || 502
-            # You can log e.response.headers[:location] here if 202
           rescue StandardError => e
             halt 500, { error: "Failed to submit to remote API: #{e.message}" }.to_json
           end
@@ -348,7 +379,7 @@ module Champion
 
           # No acceptable type
           error 406
-        rescue JSON::ParserError, StandardError => e
+        rescue JSON::ParserError, StandardError => e # rubocop:disable Lint/ShadowedException
           # This is where your "undefined method `value' for nil" was probably coming from
           # → safer handling now
           status 500
@@ -384,12 +415,11 @@ module Champion
                        'Invalid calculation URI; must be a Google Spreadsheet URL')
         end
         warn "registering #{calculation_uri}"
-        algorithm = Algorithm.new(calculation_uri: calculation_uri, guid: 'http://example.org/mock') # mock is replaced when object is finished
+        algorithm = Algorithm.new(calculation_uri: calculation_uri, guid: 'http://example.org/mock', # mock is replaced when object is finished
+                                  baseURI: champion_base_url)
         algorithm.register
         sleep 10 # TODO: Replace with retry mechanism to poll FDP index for ingestion
-        algorithmpath = URI(algorithm.algorithm_guid).path
-        warn "AlgoPath is #{algorithmpath}"
-        redirect to("#{algorithmpath}/display"), 302
+        redirect to("/champion/algorithms/#{algorithm.algorithm_id}/display"), 302
       end
 
       # Displays a specific algorithm’s metadata in HTML format.
@@ -411,7 +441,16 @@ module Champion
       #   # GET /champion/algorithms/
       #   # Returns HTML list or JSON/JSON-LD data
       get %r{/champion/algorithms/?}, provides: [:html, :json, 'application/ld+json'] do
+        keyword = params['keyword'] || nil
+
         @list = Algorithm.list
+        if keyword
+          keyword = keyword.downcase
+          @list = @list.select do |data|
+            data[:title]&.downcase&.include?(keyword) ||
+              data[:description]&.downcase&.include?(keyword)
+          end
+        end
         case content_type
         when %r{application/json} || %r{application/ld+json}
           content_type :json
@@ -441,9 +480,9 @@ module Champion
         when %r{application/json} || %r{application/ld+json}
           halt @dcat.dump(:jsonld)
         when %r{text/turtle}
-          halt @dcat.dump(:turtle)
+          halt @dcat.dump(:turtle, writer: RDF::Turtle::Writer)
         end
-        halt @dcat.dump(:turtle)
+        halt @dcat.dump(:turtle, writer: RDF::Turtle::Writer)
       end
 
       # Renders a form for initiating an algorithm assessment.
@@ -494,7 +533,7 @@ module Champion
       get '/champion/assess/algorithm/*', provides: [:json] do
         algorithmid = params[:splat].first
         content_type :json
-        openapi_spec = Algorithm.generate_assess_algorithm_openapi(algorithmid: algorithmid)
+        openapi_spec = Algorithm.generate_assess_algorithm_openapi(algorithmid: algorithmid, base_url: champion_base_url)
         halt openapi_spec.to_json
       end
 
@@ -523,7 +562,7 @@ module Champion
         scoringfunction = Algorithm.retrieve_by_id(algorithm_id: algorithmid)
         unless scoringfunction
           render_error(404,
-                       'Need valid algorithm id (in the URL, and already registered in the OSTrails Index) is required')
+                       'Need valid algorithm id (in the URL, and already registered in the FDP Index) is required')
         end
         warn "scoringfunction #{scoringfunction}"
         guid = nil
@@ -557,7 +596,8 @@ module Champion
 
         render_error(400, 'GUID or ResultSet (or file upload) are required') unless resultset || guid
 
-        algorithm = Algorithm.new(calculation_uri: scoringfunction, guid: guid, resultset: resultset)
+        algorithm = Algorithm.new(calculation_uri: scoringfunction, guid: guid, resultset: resultset,
+                                  baseURI: champion_base_url)
         unless algorithm.valid
           render_error(406,
                        'The data provided were invalid. Check that you are using a registered algorithm')
@@ -574,6 +614,9 @@ module Champion
         #   conditions: conditions
         # }
         # warn "RESULT @result is #{@result.inspect} "
+        # A TestResultSet containing one or more error TestResults is incomplete;
+        # 207 lets clients detect that without inspecting the body.
+        status 207 if @result[:has_errors]
         case content_type
         when %r{text/html}
           halt erb :algorithm_execution_output, layout: :algorithm_execution_layout
@@ -613,7 +656,15 @@ module Champion
              erb(:error,
                  locals: { message: 'The server was unable to find that algorithm. This may be a temporary problem' })
       end
-      Algorithm.new(calculation_uri: calculation_uri, guid: 'http://example.org/mock')
+      Algorithm.new(calculation_uri: calculation_uri, guid: 'http://example.org/mock', baseURI: champion_base_url)
+    end
+
+    # Public base URL of this Champion (the equivalent of <host>/champion):
+    # CHAMPION_BASE_URL when set, otherwise the address this request arrived on.
+    # Used for algorithm identifiers and the example commands on pages.
+    # @return [String] without a trailing slash
+    def champion_base_url
+      Configuration.champion_base_url || "#{request.base_url}/champion"
     end
 
     # Helper method to render error responses with a consistent template.
