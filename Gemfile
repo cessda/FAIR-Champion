@@ -8,7 +8,8 @@ gem 'cgi', '~> 0.4.1'
 gem 'csv'
 gem 'erb', '~> 4.0'
 gem 'fileutils', '~>1.5.0'
-gem 'json', '~> 2.6.3'
+gem 'http', '~> 6.0' # outbound HTTP client (lib/champion_http_client.rb)
+gem 'json', '~> 2.7'
 gem 'json-canonicalization', '~> 1.0.0'
 gem 'linkeddata', '~> 3.2.0'
 gem 'linkheaders-processor', '~> 0.1.20'
@@ -18,11 +19,9 @@ gem 'openapi3_parser', '~> 0.9.2'
 gem 'parseconfig', '~>1.1.2'
 gem 'rake', '~> 13.0'
 gem 'rbs', '~>3.8.1'
-gem 'rdf-raptor', '~> 3.1.0'
+gem 'rdf-raptor', '~> 3.2.0'
 gem 'require_all', '~> 3.0.0'
-gem 'rest-client', '~>2.1.0'
 gem 'rubocop', '~> 1.72'
-gem 'ruby-debug-ide'
 gem 'securerandom'
 gem 'sinatra', '~> 3.0.6'
 gem 'sinatra-cross_origin'
@@ -33,6 +32,13 @@ gem 'tux'
 # gem 'uri'
 gem 'openapi_parser', '~> 2.1'
 gem 'xml-simple', '~>1.1.8'
+
+# Local debugging only. It builds the native `debase` extension at install
+# time, which fails on newer compilers (CI on ubuntu-latest), so CI and the
+# production image (bundle without 'development test') both skip it.
+group :development do
+  gem 'ruby-debug-ide'
+end
 
 group :development, :test do
   gem 'pry', '~> 0.15.2'
@@ -62,3 +68,5 @@ gem 'uri', '~> 1.0'
 gem 'json_pure', '~> 2.8'
 
 gem "dentaku", "~> 3.5"
+
+gem 'ftr_ruby', '~> 0.1.15'
