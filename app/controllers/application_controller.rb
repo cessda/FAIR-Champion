@@ -8,7 +8,21 @@ require_rel '../views'
 
 module Champion
   class ChampionApp < Sinatra::Base
-    # Call set_routes only in app context
-    set_routes unless ENV['RACK_ENV'] == 'test' # Avoid in test environment
+    # In app context only (the test suite sets its own configuration and
+    # registers routes itself): refuse to start unless fully configured.
+    unless ENV['RACK_ENV'] == 'test'
+      begin
+        Configuration.validate!
+      rescue Configuration::MissingSetting => e
+        warn e.message
+        exit 1
+      end
+      unless Configuration.champion_base_url
+        warn 'CHAMPION_BASE_URL is not set: algorithm identifiers and example commands ' \
+             'will use the address each request arrives on (set it to this ' \
+             "instance's public URL, e.g. a w3id, to keep identifiers stable)."
+      end
+      set_routes
+    end
   end
 end
