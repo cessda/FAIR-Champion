@@ -4,13 +4,14 @@ require 'rdf/vocab'
 require 'json'
 require 'json/ld' # For JSON-LD parsing support
 require 'csv'
-require 'rest-client'
 require 'sparql/client' # doesn't exist apparently
 require 'linkeddata'
 require 'uri'
 require 'dentaku'
 
 require_relative 'dcat_extractor'
+require_relative 'fdp_index'
+require_relative 'champion_http_client'
 
 class JSON::Ext::Generator::State
   # monkey patch due to incompatibilities between linkeddata gem and json-ld
@@ -50,9 +51,8 @@ class Algorithm
   # RDF Vocabulary for PROV-O (Provenance Ontology).
   PROV = RDF::Vocab::PROV
 
-  # curl -v -L -H "content-type: application/json"
-  # -d '{"clientUrl": "https://my.domain.org/path/to/DCAT/record.ttl"}'
-  # https://tools.ostrails.eu/fdp-index-proxy/proxy
+  # Registration is a POST of {"clientUrl": "<DCAT record URL>"} to the FDP Index
+  # proxy (Configuration.fdp_index_proxy, set by FDP_INDEX_PROXY).
 
   # Mapping of DCAT properties to RDF predicates for metadata extraction.
   # @return [Hash<Symbol, RDF::URI>] A frozen hash mapping property names to RDF predicates.
@@ -112,14 +112,19 @@ class Algorithm
   # @param guid [String, nil] The GUID of the digital object to assess (optional if resultset is provided).
   # @param resultset [String, nil] The JSON-LD result set from a previous test execution (optional if guid is provided).
   # @return [Algorithm] A new instance of the Algorithm class.
-  # @raise [RestClient::Exception] If the HTTP request to fetch the CSV fails.
+  # @raise [RuntimeError] If the spreadsheet's CSV export does not return 2xx.
+  # @raise [HTTP::Error] If the spreadsheet cannot be reached at all.
   # @example
   #   algo = Algorithm.new(
   #     calculation_uri: 'https://docs.google.com/spreadsheets/d/16s2klErdtZck2b6i2Zp_PjrgpBBnnrBKaAvTwrnMB4w',
   #     guid: 'https://example.org/target/456'
   #   )
-  def initialize(calculation_uri:, baseURI: 'https://w3id.org/FAIR-Champion', guid: nil, resultset: nil)
+  def initialize(calculation_uri:, baseURI: Configuration.champion_base_url, guid: nil, resultset: nil)
     @calculation_uri = calculation_uri
+    # baseURI is the public base of the Champion that owns this algorithm; it
+    # is part of the algorithm's identifier, so never guess it.
+    raise ArgumentError, 'baseURI is required (pass it, or set CHAMPION_BASE_URL)' if baseURI.to_s.strip.empty?
+
     @baseURI = baseURI.gsub(%r{/+$}, '')
     @guid = guid
     @resultset = resultset
@@ -144,24 +149,23 @@ class Algorithm
     calculation_uri = calculation_uri.sub(%r{/edit.*$}, '')
     calculation_uri = calculation_uri.sub(%r{/$}, '') # remove trailing slash also
     csv_url = "#{calculation_uri}/export?exportFormat=csv"
-    # Use RestClient with follow redirects (default max_redirects is 10)
+    # Google answers the export URL with a redirect, which the client follows
     warn "executing get on #{csv_url} with good headers"
 
-    response = RestClient::Request.execute(
-      method: :get,
-      url: csv_url,
+    response = Champion::HTTPClient.get(
+      csv_url,
       headers: {
         'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
         'Accept' => 'text/csv, text/plain, application/octet-stream, */*',
         'Accept-Language' => 'en-US,en;q=0.9',
-        'Referer' => 'https://docs.google.com/',
-        'Connection' => 'keep-alive'
-      },
-      max_redirects: 10
+        'Referer' => 'https://docs.google.com/'
+      }
     )
-    # Split CSV into lines to identify blocks
     warn "response is #{response.inspect}"
-    @csv = response.body.encode('UTF-8', invalid: :replace, undef: :replace, replace: "\u{FFFD}").lines
+    raise "Could not fetch the algorithm spreadsheet #{csv_url}: #{response.status}" unless response.status.success?
+
+    # Split CSV into lines to identify blocks
+    @csv = response.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: "\u{FFFD}").lines
   end
 
   # Processes the algorithm by loading configuration, running tests (if needed), and evaluating results.
@@ -351,7 +355,7 @@ class Algorithm
   def generate_execution_output_rdf(output:, algorithmid:) # output is the object above here... with metadata, test results, narratives, and resultset
     benchmarkscore = RDF::Graph.new
     uniqid = Time.now.to_i
-    # baseURI: 'https://w3id.org/FAIR-Champion'
+    # baseURI: this Champion's public base (CHAMPION_BASE_URL, e.g. https://w3id.org/FAIR-Champion)
     subject = RDF::URI.new("#{baseURI}/assess/algorithm/#{algorithmid}/result_#{uniqid}")
     activity = RDF::URI.new("#{baseURI}/assess/algorithm/#{algorithmid}/result_#{uniqid}/activity")
     benchmarkscore << RDF::Statement.new(subject, RDF.type, FTR.BenchmarkScore)
@@ -390,22 +394,23 @@ class Algorithm
     # File.write(filename, { calculation_uri => algorithm_guid }.to_json)
     # warn 'Stored mapping'
 
-    # curl -v -L -H "content-type: application/json"
-    # -d '{"clientUrl": "https://my.domain.org/path/to/DCAT/record.ttl"}'
-    # https://tools.ostrails.eu/fdp-index-proxy/proxy
-    # Configuration.fdp_index_proxy = ENV['Configuration.fdp_index_proxy'] || "https://tools.ostrails.eu/fdp-index-proxy/proxy"
+    # POST {"clientUrl": "<DCAT record URL>"} to the FDP Index proxy
+    # (Configuration.fdp_index_proxy, set by FDP_INDEX_PROXY)
     # get '/champion/algorithms/:algorithm'
 
     warn "client url is #{algorithm_guid}"
     warn Configuration.fdp_index_proxy
 
-    RestClient::Request.execute(
-      method: :post,
-      url: Configuration.fdp_index_proxy,
-      payload: { 'clientUrl' => algorithm_guid }.to_json, # this needs to respond with DCAT, so I use the proxy at algorithm_guid (set in initialize)
-      headers: { accept: 'application/json', content_type: 'application/json' },
-      max_redirects: 10
+    response = Champion::HTTPClient.post(
+      Configuration.fdp_index_proxy,
+      json: { 'clientUrl' => algorithm_guid }, # this needs to respond with DCAT, so I use the proxy at algorithm_guid (set in initialize)
+      headers: { 'Accept' => 'application/json' }
     )
+    unless response.status.success?
+      raise "Registering #{algorithm_guid} with the FDP Index proxy failed: #{response.status} #{response}"
+    end
+
+    response
   end
 
   def self.retrieve_by_id(algorithm_id:)
@@ -443,7 +448,7 @@ class Algorithm
     # EOQ
 
     #       warn "query is #{query}"
-    #       endpoint = SPARQL::Client.new(Configuration.fdpindex_sparql)
+    #       endpoint = SPARQL::Client.new(Configuration.fdp_index_sparql)
 
     #       begin
     #         # Execute the query
@@ -519,6 +524,29 @@ class Algorithm
     results
   end
 
+  # Pairs of [deployment URL prefix, persistent identifier prefix] that name
+  # the same tests. A transition table for the move of test identifiers to
+  # w3id: algorithm spreadsheets and test results may use either form until
+  # every spreadsheet and test has moved. More specific prefixes first.
+  TEST_ID_EQUIVALENTS = [
+    ['https://tests.ostrails.eu/community-tests/', 'https://w3id.org/FAIR_Tests/community-tests/'],
+    ['https://tests.ostrails.eu/tests/', 'https://w3id.org/FAIR_Tests/']
+  ].freeze
+
+  # Every form of a test identifier that names the same test.
+  #
+  # @param testid [String] e.g. https://tests.ostrails.eu/tests/fc_metadata_protocol
+  # @return [Array<String>] the identifier itself first, then its equivalent
+  #   (e.g. https://w3id.org/FAIR_Tests/fc_metadata_protocol), if any
+  def self.equivalent_test_ids(testid)
+    id = testid.to_s.strip
+    TEST_ID_EQUIVALENTS.each do |deployed, persistent|
+      return [id, persistent + id.delete_prefix(deployed)] if id.start_with?(deployed)
+      return [id, deployed + id.delete_prefix(persistent)] if id.start_with?(persistent)
+    end
+    [id]
+  end
+
   def parse_single_test_response(testid:)
     # warn 'GRAPH:', graph.dump(:turtle), "\n\n"
     # <urn:fairtestoutput:2152d30f-516c-43da-b647-4f4726c33fbb> a <https://w3id.org/ftr#TestResult>;
@@ -527,12 +555,16 @@ class Algorithm
     warn "looking for id #{testid}"
     prov = RDF::Vocab::PROV
     ftr = RDF::Vocabulary.new('https://w3id.org/ftr#')
-    test_uri = RDF::URI.new(testid)
+    # The spreadsheet and the test result may name the same test in different
+    # (equivalent) forms during the move to persistent identifiers.
+    test_uris = self.class.equivalent_test_ids(testid).map { |id| RDF::URI.new(id) }
 
-    solutions = RDF::Query.execute(@resultsetgraph) do
-      pattern [:result, RDF.type, ftr.TestResult]
-      pattern [:result, ftr.outputFromTest, test_uri] # <-- mandatory link, reliable across all test frameworks
-      pattern [:result, prov.value, :value]
+    solutions = test_uris.flat_map do |test_uri|
+      RDF::Query.execute(@resultsetgraph) do
+        pattern [:result, RDF.type, ftr.TestResult]
+        pattern [:result, ftr.outputFromTest, test_uri] # <-- mandatory link, reliable across all test frameworks
+        pattern [:result, prov.value, :value]
+      end.to_a
     end
 
     warn "SOLUTIONS for <#{testid}>", solutions.inspect, "\n"
@@ -554,10 +586,12 @@ class Algorithm
     log = 'no log found'
     begin
       # LOG is optional, but if it exists, it can be helpful for debugging, so we add it to the metadata of the test result
-      logsolutions = RDF::Query.execute(@resultsetgraph) do
-        pattern [:result, RDF.type, ftr.TestResult]
-        pattern [:result, ftr.outputFromTest, test_uri]
-        pattern [:result, ftr.log, :log]
+      logsolutions = test_uris.flat_map do |test_uri|
+        RDF::Query.execute(@resultsetgraph) do
+          pattern [:result, RDF.type, ftr.TestResult]
+          pattern [:result, ftr.outputFromTest, test_uri]
+          pattern [:result, ftr.log, :log]
+        end.to_a
       end
       log = logsolutions.first[:log].to_s
     rescue StandardError
@@ -718,8 +752,6 @@ class Algorithm
 
   # get all algorithms
   def self.list
-    client = SPARQL::Client.new(Configuration.fdpindex_sparql)
-
     algossquery = <<EOQ
       PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
       PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -748,7 +780,7 @@ class Algorithm
       GROUP BY ?identifier
 EOQ
 
-    results = client.query(algossquery)
+    results = Champion::FDPIndex.query(algossquery)
 
     results.map do |solution|
       solution.bindings.transform_values(&:to_s)
@@ -757,7 +789,8 @@ EOQ
   end
 
   # Function to generate OpenAPI spec for the assess algorithm endpoint
-  def self.generate_assess_algorithm_openapi(algorithmid:)
+  # @param base_url [String] public base URL of this Champion (see Configuration.champion_base_url)
+  def self.generate_assess_algorithm_openapi(algorithmid:, base_url:)
     {
       openapi: '3.0.3',
       info: {
@@ -766,14 +799,7 @@ EOQ
         version: '1.0.0'
       },
       servers: [
-        {
-          url: 'https://{host}',
-          variables: {
-            host: {
-              default: 'w3id.org/FAIR-Champion'
-            }
-          }
-        }
+        { url: base_url.to_s.sub(%r{/+\z}, '') }
       ],
       paths: {
         "/assess/algorithm/#{algorithmid}": {
